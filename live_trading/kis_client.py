@@ -350,7 +350,10 @@ class KISClient:
             except Exception as e:
                 last = e
             time.sleep(1.0)
-        raise OrderNotSent(f"hashkey 발급 실패 — 주문 안 보냄: {last}")
+        # hashkey 는 KIS 필수값이 아니다 (공식 kis_auth.py: "hash key 필수 사항아님, 생략가능").
+        # 2026-11-26·12-02 SPY 주문이 hashkey 500 으로 두 번 막혔다 → 실패하면 헤더 없이 주문한다.
+        log.warning(f"[hashkey] 발급 실패 — hashkey 없이 주문: {last}")
+        return ""
 
     # ── 시세 조회 ───────────────────────────────────────────────────────
     def get_price(self, symbol: str) -> dict:
@@ -820,7 +823,8 @@ class KISClient:
         hashkey = self._hashkey(body)
         time.sleep(0.5)
         headers = self._headers(tr_id)
-        headers["hashkey"] = hashkey
+        if hashkey:
+            headers["hashkey"] = hashkey
         log.info(f"[order US] {side} {symbol} x{qty} @{ord_unpr} (tr_id={tr_id})")
         # 여기부터는 요청이 브로커에 닿았을 수 있다. "거부" 로 확인된 것(4xx, rt_cd != 0)만 실패로 돌려주고
         # 나머지는 전부 OrderOutcomeUnknown — 호출측이 재전송하지 않고 잔고로 확정한다.
@@ -910,7 +914,8 @@ class KISClient:
             hashkey = self._hashkey(body)
             time.sleep(0.5)
             headers = self._headers(tr_id)
-            headers["hashkey"] = hashkey
+            if hashkey:
+                headers["hashkey"] = hashkey
             log.info(f"[revise KR] {order_no} → 시장가 (tr_id={tr_id})")
             r = requests.post(url, headers=headers, data=json.dumps(body), timeout=10)
             d = r.json() if r.ok else {"msg1": r.text[:200]}
@@ -947,7 +952,8 @@ class KISClient:
         hashkey = self._hashkey(body)
         time.sleep(0.5)
         headers = self._headers(tr_id)
-        headers["hashkey"] = hashkey
+        if hashkey:
+            headers["hashkey"] = hashkey
         log.info(f"[order KR] {side} {symbol} x{qty} @{ord_unpr}원 (tr_id={tr_id})")
         r = requests.post(url, headers=headers,
                           data=json.dumps(body), timeout=10)
