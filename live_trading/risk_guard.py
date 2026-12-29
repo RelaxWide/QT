@@ -95,7 +95,8 @@ def _buys_since(ts: str) -> float:
     return tot
 
 
-def _take_unsettled(market: str, session: str | None, cash: float | None = None) -> float:
+def _take_unsettled(market: str, session: str | None, cash: float | None = None,
+                    prev: tuple[str, float] | None = None) -> float:
     """
     아직 주문가능금액(cash)에 안 들어온 매도대금.
     - 현재 세션에 체결된 대금: 미결제로 센다.
@@ -104,6 +105,10 @@ def _take_unsettled(market: str, session: str | None, cash: float | None = None)
       $5,178 이 통째로 빠져 NAV 가 -37% 로 찍혔다 (가짜 낙폭 → 신규 매수 차단, MDD 기록 오염).
       판정: 처음 셀 때의 현금(base_cash) 대비 현재 현금 + 그 뒤 매수 주문액 이 대금의 90% 이상 늘었으면 결제.
       SETTLE_MAX_DAYS 가 지나면 확인 없이 정리한다.
+    - 처음 세는 대금: 이미 현금에 반영됐는지부터 본다. prev = 직전 NAV 행의 (날짜, 현금).
+      매도 체결 뒤 같은 밤에 매수 주문이 나가면 KIS 가 매도대금을 먼저 써서 현금이 그만큼 덜 준다.
+      예상 현금(직전 현금 - 그 뒤 매수 주문액)보다 많은 만큼은 이미 들어온 돈이므로 다시 더하지 않는다.
+      (2026-12-24: CRL·RVTY·TYL $1,224 + SPY 매수 → 두 번 세어 총자산이 $16,024 로 부풀려짐)
     """
     p = _unsettled_path(market)
     if session is None or not p.exists():
@@ -111,8 +116,9 @@ def _take_unsettled(market: str, session: str | None, cash: float | None = None)
     all_items = json.loads(p.read_text(encoding="utf-8"))
     now = datetime.now().isoformat()
     changed = False
-    for x in all_items:
-        if cash is not None and "base_cash" not in x:
+    fresh = [x for x in all_items if "base_cash" not in x]
+    if cash is not None:
+        for x in fresh:
             x["base_cash"], x["base_ts"] = round(cash, 2), now
             changed = True
     old = sorted((x for x in all_items if x["session"] < session), key=lambda x: x["session"])
@@ -129,6 +135,19 @@ def _take_unsettled(market: str, session: str | None, cash: float | None = None)
                 if delta >= 0.9 * float(x["amount"]) or age > SETTLE_MAX_DAYS:
                     settled.add(id(x))
                     delta -= float(x["amount"])
+    fresh = [x for x in fresh if id(x) not in settled]
+    if fresh and cash is not None and prev is not None:
+        # 이번에 결제가 확인된 이전 대금은 현금 증가분에서 뺀다. NAV 는 장 마감 뒤 기록 → 06:00 이후 주문만 센다.
+        done = sum(float(x["amount"]) for x in all_items if id(x) in settled)
+        amt  = sum(float(x["amount"]) for x in fresh)
+        inc  = min(amt, max(0.0, cash - prev[1] + _buys_since(f"{prev[0][:10]}T06:00") - done))
+        if inc >= 0.9 * amt:
+            settled |= {id(x) for x in fresh}
+        elif inc > 0.1 * amt:
+            for x in fresh:
+                x["amount"] = round(float(x["amount"]) * (1 - inc / amt), 2)
+        if inc > 0.1 * amt:
+            log.info(f"[nav] 매도대금 ${amt:,.2f} 중 ${inc:,.2f} 는 이미 현금에 반영됨 — 중복 합산 안 함")
     items = [x for x in all_items if id(x) not in settled]
     if changed or len(items) != len(all_items):
         try:
@@ -188,12 +207,14 @@ def record_nav(market: str, balance: dict, today: str | None = None,
         return None
     cash_key = "cash_krw" if market == "kr" else "cash_usd"
     cash  = float(balance.get(cash_key, 0) or 0)
-    unsettled = _take_unsettled(market, session, cash)
-    total = cash + unsettled + sum(float(p.get("eval_amt", 0) or 0) for p in balance.get("positions", []))
     today = today or date.today().isoformat()
-
     all_rows = load_nav(market)
     rows = [r for r in all_rows if r["date"] != today]
+    prev = None
+    if rows and rows[-1].get("cash") not in (None, ""):
+        prev = (rows[-1]["date"], float(rows[-1]["cash"]))
+    unsettled = _take_unsettled(market, session, cash, prev)
+    total = cash + unsettled + sum(float(p.get("eval_amt", 0) or 0) for p in balance.get("positions", []))
     # 입출금은 정확히 한 번만 반영한다. 근거는 NAV 행 자체에 남긴다 (flow_ids = 그 행에 반영된 항목 ID).
     # NAV 파일은 통째로 교체되므로 "flow 금액" 과 "어떤 항목이 들어갔는지" 가 항상 함께 저장된다.
     #   · 다른 날짜의 행에 ID 가 있는 항목 = 반영 끝 → 대기 파일에서 지운다 (실패해도 다시 더해지지 않음)
